@@ -349,12 +349,7 @@ def _export_ics(state: dict, tz_offset: int) -> None:
 
     path = ics_engine.generate_ics(ics_matches)
     print(f"\n  📄 已导出: {path}")
-
-    import platform
-    if platform.system() == "Darwin":
-        import subprocess
-        subprocess.run(["open", path], check=False)
-        print("  已自动打开 .ics 文件")
+    print("  双击文件或发送到手机即可导入日历")
 
 
 def _write_match_incremental(
