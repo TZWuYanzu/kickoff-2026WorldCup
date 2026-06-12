@@ -1,0 +1,747 @@
+#!/usr/bin/env python3
+"""2026 World Cup calendar manager — CLI entry point.
+
+Usage:
+    python3 add_to_calendar.py init   [--my-teams T1 T2 ...] [--dry-run]
+    python3 add_to_calendar.py update [--results-json FILE]
+"""
+
+import argparse
+import json
+import os
+import sys
+from collections import defaultdict
+from typing import Optional
+
+from match_data import (
+    TEAM_CN, CN_TO_EN, DEFAULT_HOT_TEAMS, STAGE_CN,
+    GROUP_MATCHES, KNOCKOUT_MATCHES, ALL_MATCHES,
+    THIRD_PLACE_POOLS,
+    Match, resolve_team_name, get_all_team_names,
+    match_title_cn, placeholder_to_cn,
+    resolve_third_place_assignment,
+)
+import calendar_engine as cal
+
+# ---------------------------------------------------------------------------
+# Constants
+# ---------------------------------------------------------------------------
+
+STATE_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "calendar_state.json")
+
+CAL_RED    = ("世界杯-我的主队",  (65535, 0, 0))
+CAL_YELLOW = ("世界杯-热门场次", (65535, 50000, 0))
+CAL_GREEN  = ("世界杯-一般场次", (0, 45000, 0))
+CAL_BLUE   = ("世界杯-淘汰赛",  (0, 20000, 65535))
+
+COLOR_ICON = {"red": "🔴", "yellow": "🟡", "green": "🟢", "blue": "🔵"}
+
+# ---------------------------------------------------------------------------
+# Time helpers
+# ---------------------------------------------------------------------------
+
+def get_local_time(
+    utc_hour: int, utc_min: int, date_str: str, tz_offset: int = 8
+) -> tuple[str, int, int]:
+    """Convert UTC to local time. Returns (local_date_str, local_hour, local_min)."""
+    from datetime import datetime, timedelta
+    y, mo, d = date_str.split("-")
+    dt = datetime(int(y), int(mo), int(d), utc_hour, utc_min)
+    dt += timedelta(hours=tz_offset)
+    return f"{dt.year}-{dt.month:02d}-{dt.day:02d}", dt.hour, dt.minute
+
+
+def fmt_time(hour: int, minute: int) -> str:
+    return f"{hour:02d}:{minute:02d}"
+
+# ---------------------------------------------------------------------------
+# Color classification (group stage only — knockout uses blue)
+# ---------------------------------------------------------------------------
+
+def classify_match(
+    match: Match, my_teams: set[str], hot_teams: set[str], tz_offset: int,
+) -> str:
+    if my_teams and (match.team1 in my_teams or match.team2 in my_teams):
+        return "red"
+    if match.team1 in hot_teams or match.team2 in hot_teams:
+        _, local_h, local_m = get_local_time(
+            match.utc_hour, match.utc_min, match.date_str, tz_offset
+        )
+        if local_h * 60 + local_m >= 7 * 60:
+            return "yellow_candidate"
+    return "green"
+
+
+def _yellow_priority(match: Match, local_h: int, local_m: int) -> int:
+    score = 0
+    tier_a = {"Argentina", "Portugal", "Brazil"}
+    tier_b = {"Netherlands", "Japan", "Morocco"}
+    for team in (match.team1, match.team2):
+        if team in tier_a:
+            score += 25
+        elif team in tier_b:
+            score += 15
+    if match.team1 in DEFAULT_HOT_TEAMS and match.team2 in DEFAULT_HOT_TEAMS:
+        score += 20
+    if 8 <= local_h <= 11:
+        score += 10
+    elif 7 <= local_h < 8 or 11 < local_h <= 12:
+        score += 5
+    return score
+
+
+def compute_colors(
+    matches: list[Match], my_teams: set[str], hot_teams: set[str],
+    tz_offset: int = 8, yellow_max_per_day: int = 3,
+) -> list[str]:
+    raw = []
+    yellow_candidates = []
+
+    for i, m in enumerate(matches):
+        c = classify_match(m, my_teams, hot_teams, tz_offset)
+        local_date, local_h, local_m = get_local_time(
+            m.utc_hour, m.utc_min, m.date_str, tz_offset
+        )
+        raw.append(c)
+        if c == "yellow_candidate":
+            pri = _yellow_priority(m, local_h, local_m)
+            yellow_candidates.append((i, local_date, pri))
+
+    yellow_candidates.sort(key=lambda x: x[2], reverse=True)
+    day_counts: dict[str, int] = defaultdict(int)
+    yellow_set: set[int] = set()
+    for idx, ld, _ in yellow_candidates:
+        if day_counts[ld] < yellow_max_per_day:
+            yellow_set.add(idx)
+            day_counts[ld] += 1
+
+    return [
+        "red" if c == "red"
+        else ("yellow" if i in yellow_set else "green") if c == "yellow_candidate"
+        else "green"
+        for i, c in enumerate(raw)
+    ]
+
+# ---------------------------------------------------------------------------
+# State persistence
+# ---------------------------------------------------------------------------
+
+def save_state(state: dict) -> None:
+    with open(STATE_FILE, "w", encoding="utf-8") as f:
+        json.dump(state, f, ensure_ascii=False, indent=2)
+
+
+def load_state() -> Optional[dict]:
+    if os.path.exists(STATE_FILE):
+        with open(STATE_FILE, "r", encoding="utf-8") as f:
+            return json.load(f)
+    return None
+
+# ---------------------------------------------------------------------------
+# Team name resolution helper
+# ---------------------------------------------------------------------------
+
+def resolve_team_list(raw_names: list[str]) -> list[str]:
+    resolved = []
+    errors = []
+    for name in raw_names:
+        en = resolve_team_name(name)
+        if en is None:
+            errors.append(name)
+        else:
+            resolved.append(en)
+    if errors:
+        print(f"ERROR: unrecognized team name(s): {', '.join(errors)}")
+        print("Available teams:")
+        for en, cn in get_all_team_names():
+            print(f"  {cn} / {en}")
+        sys.exit(1)
+    return resolved
+
+# ---------------------------------------------------------------------------
+# Calendar name for a given match + color
+# ---------------------------------------------------------------------------
+
+def cal_name_for(color: str) -> str:
+    mapping = {
+        "red": CAL_RED[0],
+        "yellow": CAL_YELLOW[0],
+        "green": CAL_GREEN[0],
+        "blue": CAL_BLUE[0],
+    }
+    return mapping[color]
+
+# ---------------------------------------------------------------------------
+# Action: init
+# ---------------------------------------------------------------------------
+
+def run_init(args: argparse.Namespace) -> None:
+    my_teams: set[str] = set()
+    if args.my_teams:
+        my_teams = set(resolve_team_list(args.my_teams))
+
+    hot_teams = DEFAULT_HOT_TEAMS - my_teams
+    tz_offset = args.timezone
+
+    # Compute colors for group matches
+    group_colors = compute_colors(GROUP_MATCHES, my_teams, hot_teams, tz_offset, args.yellow_max)
+
+    has_red = any(c == "red" for c in group_colors)
+    has_yellow = any(c == "yellow" for c in group_colors)
+
+    print("=" * 60)
+    print("2026 FIFA 世界杯 — 全赛程添加至 macOS 日历")
+    print("=" * 60)
+    print()
+    if my_teams:
+        cn_names = ", ".join(TEAM_CN.get(t, t) for t in sorted(my_teams))
+        print(f"  🔴 我的主队: {cn_names}")
+    hot_cn = ", ".join(TEAM_CN.get(t, t) for t in sorted(hot_teams))
+    print(f"  🟡 热门球队: {hot_cn}")
+    print(f"  🟢 其余小组赛")
+    print(f"  🔵 淘汰赛 (32强→决赛)")
+    print(f"  🌏 时区: UTC+{tz_offset} | 黄色每天上限: {args.yellow_max}")
+    print()
+
+    if args.dry_run:
+        print("  [DRY RUN] 仅预览，不写入日历\n")
+
+    # Create calendars
+    if not args.dry_run:
+        cals = []
+        if has_red:
+            cals.append(CAL_RED)
+        if has_yellow:
+            cals.append(CAL_YELLOW)
+        cals.append(CAL_GREEN)
+        cals.append(CAL_BLUE)
+        cal.delete_calendar("世界杯-重点场次")
+        if not cal.ensure_calendars(cals):
+            print("ERROR: failed to create calendars")
+            sys.exit(1)
+        print(f"  已创建 {len(cals)} 个日历\n")
+
+    state = {
+        "my_teams": sorted(my_teams),
+        "hot_teams": sorted(hot_teams),
+        "timezone_offset": tz_offset,
+        "events": {},
+        "scores": {},
+        "standings": {},
+    }
+
+    counts = {"red": 0, "yellow": 0, "green": 0, "blue": 0}
+
+    # ── Group stage ──
+    print("── 小组赛 (72场) ──\n")
+    for i, m in enumerate(GROUP_MATCHES):
+        color = group_colors[i]
+        _write_match(m, color, state, tz_offset, args.dry_run, counts,
+                     total_label=f"{m.match_id:02d}/104")
+
+    # ── Knockout stage ──
+    print("\n── 淘汰赛 (32场) ──\n")
+    for m in KNOCKOUT_MATCHES:
+        _write_match(m, "blue", state, tz_offset, args.dry_run, counts,
+                     total_label=f"{m.match_id}/104")
+
+    if not args.dry_run:
+        save_state(state)
+
+    print()
+    print("=" * 60)
+    total = sum(counts.values())
+    mode = "[DRY RUN] 预览" if args.dry_run else "完成"
+    print(f"  {mode}! 共 {total} 场比赛")
+    if has_red:
+        print(f"  🔴 我的主队 (红色): {counts['red']} 场")
+    if has_yellow:
+        print(f"  🟡 热门场次 (黄色): {counts['yellow']} 场")
+    print(f"  🟢 一般场次 (绿色): {counts['green']} 场")
+    print(f"  🔵 淘汰赛 (蓝色): {counts['blue']} 场")
+    print("=" * 60)
+
+
+def _write_match(
+    m: Match, color: str, state: dict, tz_offset: int,
+    dry_run: bool, counts: dict, total_label: str,
+) -> None:
+    local_date, local_h, local_m = get_local_time(
+        m.utc_hour, m.utc_min, m.date_str, tz_offset
+    )
+    icon = COLOR_ICON[color]
+    target_cal = cal_name_for(color)
+    title = match_title_cn(m, include_score=False)
+
+    if m.stage == "group":
+        stage_label = f"{m.group}组"
+    else:
+        stage_label = STAGE_CN.get(m.stage, m.stage)
+
+    t1_cn = TEAM_CN.get(m.team1, placeholder_to_cn(m.team1))
+    t2_cn = TEAM_CN.get(m.team2, placeholder_to_cn(m.team2))
+    print(
+        f"{icon} [{total_label}] {stage_label}: "
+        f"{t1_cn} vs {t2_cn} | 北京 {local_date} {fmt_time(local_h, local_m)}"
+    )
+
+    notes = f"{stage_label} | 北京时间 {fmt_time(local_h, local_m)} | {m.venue}"
+
+    if not dry_run:
+        year, month, _ = local_date.split("-")
+        day = int(local_date.split("-")[2])
+        end_h = local_h + 2
+        end_day = day
+        if end_h >= 24:
+            end_h -= 24
+            end_day += 1
+
+        uid = cal.add_event(
+            calendar_name=target_cal,
+            title=title,
+            start=(int(year), int(month), day, local_h, local_m),
+            end=(int(year), int(month), end_day, end_h, local_m),
+            location=m.venue,
+            notes=notes,
+        )
+        if uid:
+            counts[color] += 1
+            state["events"][str(m.match_id)] = {
+                "match_id": m.match_id,
+                "stage": m.stage,
+                "calendar_name": target_cal,
+                "color": color,
+                "uid": uid,
+                "team1": m.team1,
+                "team2": m.team2,
+                "score": None,
+            }
+    else:
+        counts[color] += 1
+
+# ---------------------------------------------------------------------------
+# Action: update
+# ---------------------------------------------------------------------------
+
+def run_update(args: argparse.Namespace) -> None:
+    state = load_state()
+    if not state:
+        print("ERROR: 未找到 calendar_state.json，请先运行 init")
+        sys.exit(1)
+
+    tz_offset = state.get("timezone_offset", 8)
+    results: dict[str, dict] = {}
+
+    # Load results from JSON file (produced by skill or manual)
+    if args.results_json:
+        with open(args.results_json, "r", encoding="utf-8") as f:
+            results = json.load(f)
+    else:
+        # Try default path
+        default_path = os.path.join(
+            os.path.dirname(os.path.abspath(__file__)), "latest_results.json"
+        )
+        if os.path.exists(default_path):
+            with open(default_path, "r", encoding="utf-8") as f:
+                results = json.load(f)
+        else:
+            print("ERROR: 未找到比赛结果文件")
+            print("请通过 Skill 自动获取结果，或提供 --results-json 参数")
+            print("结果文件格式: {\"match_id\": {\"score\": \"2-1\", \"team1\": \"...\", \"team2\": \"...\"}}")
+            sys.exit(1)
+
+    print("=" * 60)
+    print("2026 FIFA 世界杯 — 更新比赛结果")
+    print("=" * 60)
+    print()
+
+    updated_scores = 0
+    updated_brackets = 0
+
+    # Step 1: Update scores for completed matches
+    print("── 更新比分 ──\n")
+    for mid_str, result_data in sorted(results.items(), key=lambda x: int(x[0])):
+        mid = int(mid_str)
+        score = result_data.get("score")
+        if not score:
+            continue
+
+        event_info = state["events"].get(mid_str)
+        if not event_info:
+            print(f"  ⚠️  M{mid}: 日历中无此事件，跳过")
+            continue
+
+        old_score = event_info.get("score")
+        if old_score == score:
+            continue
+
+        # Update match data in state
+        event_info["score"] = score
+        if "team1" in result_data:
+            event_info["team1"] = result_data["team1"]
+        if "team2" in result_data:
+            event_info["team2"] = result_data["team2"]
+        state["scores"][mid_str] = score
+
+        # Build new title
+        t1 = event_info.get("team1", "")
+        t2 = event_info.get("team2", "")
+        t1_cn = TEAM_CN.get(t1, t1)
+        t2_cn = TEAM_CN.get(t2, t2)
+        new_title = f"⚽ {t1_cn} {score} {t2_cn}"
+
+        if not args.dry_run:
+            ok = cal.update_event_summary(
+                event_info["calendar_name"], event_info["uid"], new_title
+            )
+            if ok:
+                updated_scores += 1
+                print(f"  ✅ M{mid}: {new_title}")
+            else:
+                print(f"  ❌ M{mid}: 更新失败")
+        else:
+            updated_scores += 1
+            print(f"  [DRY] M{mid}: {new_title}")
+
+    # Step 2: Compute standings if group matches have results
+    print("\n── 计算积分榜 ──\n")
+    standings = compute_standings(state)
+    state["standings"] = {
+        g: [{"team": t, "pts": p, "gd": gd, "gf": gf}
+            for t, p, gd, gf in rows]
+        for g, rows in standings.items()
+    }
+
+    groups_complete = sum(1 for g, rows in standings.items() if len(rows) > 0)
+    print(f"  已有 {groups_complete}/12 组有积分数据")
+
+    # Step 3: Resolve knockout bracket
+    print("\n── 更新淘汰赛对阵 ──\n")
+    resolved = resolve_bracket(state, standings)
+
+    for mid_str, (new_t1, new_t2) in sorted(resolved.items(), key=lambda x: int(x[0])):
+        mid = int(mid_str)
+        event_info = state["events"].get(mid_str)
+        if not event_info:
+            continue
+
+        old_t1 = event_info.get("team1", "")
+        old_t2 = event_info.get("team2", "")
+
+        if old_t1 == new_t1 and old_t2 == new_t2:
+            continue
+
+        event_info["team1"] = new_t1
+        event_info["team2"] = new_t2
+
+        # Build new title
+        t1_cn = TEAM_CN.get(new_t1, placeholder_to_cn(new_t1))
+        t2_cn = TEAM_CN.get(new_t2, placeholder_to_cn(new_t2))
+        m = _find_match(mid)
+        stage_cn = STAGE_CN.get(m.stage, m.stage) if m else ""
+
+        score = event_info.get("score")
+        if score:
+            new_title = f"⚽ {t1_cn} {score} {t2_cn}"
+        else:
+            new_title = f"⚽ {stage_cn}: {t1_cn} vs {t2_cn}"
+
+        if not args.dry_run:
+            ok = cal.update_event_summary(
+                event_info["calendar_name"], event_info["uid"], new_title
+            )
+            if ok:
+                updated_brackets += 1
+                print(f"  ✅ M{mid}: {new_title}")
+            else:
+                print(f"  ❌ M{mid}: 更新失败")
+        else:
+            updated_brackets += 1
+            print(f"  [DRY] M{mid}: {new_title}")
+
+    if not args.dry_run:
+        save_state(state)
+
+    print()
+    print("=" * 60)
+    mode = "[DRY RUN]" if args.dry_run else ""
+    print(f"  {mode} 更新完成: {updated_scores} 场比分, {updated_brackets} 场对阵")
+    print("=" * 60)
+
+
+def _find_match(match_id: int) -> Optional[Match]:
+    for m in ALL_MATCHES:
+        if m.match_id == match_id:
+            return m
+    return None
+
+# ---------------------------------------------------------------------------
+# Standings computation
+# ---------------------------------------------------------------------------
+
+def compute_standings(state: dict) -> dict[str, list[tuple[str, int, int, int]]]:
+    """Compute group standings from results in state.
+    Returns {group: [(team, points, goal_diff, goals_for), ...]} sorted by rank.
+    """
+    standings: dict[str, dict[str, list[int]]] = {}
+    # {group: {team: [pts, gd, gf]}}
+
+    for m in GROUP_MATCHES:
+        g = m.group
+        if g not in standings:
+            standings[g] = {}
+        for t in (m.team1, m.team2):
+            if t not in standings[g]:
+                standings[g][t] = [0, 0, 0]  # pts, gd, gf
+
+    scores = state.get("scores", {})
+    for m in GROUP_MATCHES:
+        mid_str = str(m.match_id)
+        score_str = scores.get(mid_str)
+        if not score_str:
+            continue
+
+        goals = _parse_score(score_str)
+        if goals is None:
+            continue
+
+        g1, g2 = goals
+        g = m.group
+        t1_stats = standings[g][m.team1]
+        t2_stats = standings[g][m.team2]
+
+        t1_stats[1] += g1 - g2  # gd
+        t1_stats[2] += g1       # gf
+        t2_stats[1] += g2 - g1
+        t2_stats[2] += g2
+
+        if g1 > g2:
+            t1_stats[0] += 3
+        elif g1 == g2:
+            t1_stats[0] += 1
+            t2_stats[0] += 1
+        else:
+            t2_stats[0] += 3
+
+    result = {}
+    for g, teams in sorted(standings.items()):
+        rows = [(t, s[0], s[1], s[2]) for t, s in teams.items()]
+        rows.sort(key=lambda x: (-x[1], -x[2], -x[3]))
+        result[g] = rows
+
+    return result
+
+
+def _parse_score(score_str: str) -> Optional[tuple[int, int]]:
+    """Parse "2-1" or "1-1 (4-3 pen)" → (2, 1) or (1, 1).
+    Returns regular-time goals only.
+    """
+    clean = score_str.strip().split("(")[0].strip()
+    parts = clean.split("-")
+    if len(parts) != 2:
+        return None
+    try:
+        return int(parts[0].strip()), int(parts[1].strip())
+    except ValueError:
+        return None
+
+# ---------------------------------------------------------------------------
+# Bracket resolution
+# ---------------------------------------------------------------------------
+
+def resolve_bracket(
+    state: dict,
+    standings: dict[str, list[tuple[str, int, int, int]]],
+) -> dict[str, tuple[str, str]]:
+    """Resolve knockout match team names based on results.
+    Returns {match_id_str: (team1, team2)} for matches that can be resolved.
+    """
+    resolved: dict[str, tuple[str, str]] = {}
+
+    # Build position → team mapping from standings
+    pos_map: dict[str, str] = {}  # "1A" → "Mexico", "2A" → "South Africa", "3A" → "..."
+    for g, rows in standings.items():
+        if len(rows) >= 3:
+            scored_matches = sum(1 for m in GROUP_MATCHES
+                                 if m.group == g and str(m.match_id) in state.get("scores", {}))
+            if scored_matches >= 3:  # at least halfway through group
+                if len(rows) >= 1:
+                    pos_map[f"1{g}"] = rows[0][0]
+                if len(rows) >= 2:
+                    pos_map[f"2{g}"] = rows[1][0]
+                if len(rows) >= 3:
+                    pos_map[f"3{g}"] = rows[2][0]
+
+    # Resolve 3rd-place assignments if all groups complete
+    groups_with_3rd = set()
+    for g, rows in standings.items():
+        scored = sum(1 for m in GROUP_MATCHES
+                     if m.group == g and str(m.match_id) in state.get("scores", {}))
+        if scored == 6 and len(rows) >= 3:
+            groups_with_3rd.add(g)
+
+    if len(groups_with_3rd) == 12:
+        third_place_teams = []
+        for g in sorted(groups_with_3rd):
+            rows = standings[g]
+            if len(rows) >= 3:
+                third_place_teams.append((g, rows[2]))
+
+        third_place_teams.sort(key=lambda x: (-x[1][1], -x[1][2], -x[1][3]))
+        qualifying_groups = frozenset(g for g, _ in third_place_teams[:8])
+        assignment = resolve_third_place_assignment(qualifying_groups)
+
+        if assignment:
+            for mid, grp in assignment.items():
+                pos_map[f"3{grp}_assigned_{mid}"] = pos_map.get(f"3{grp}", f"3{grp}")
+
+            for m in KNOCKOUT_MATCHES:
+                if m.match_id in THIRD_PLACE_POOLS:
+                    assigned_grp = assignment.get(m.match_id)
+                    if assigned_grp and f"3{assigned_grp}" in pos_map:
+                        pos_map[f"3_M{m.match_id}"] = pos_map[f"3{assigned_grp}"]
+
+    # Winner/loser resolution from completed knockout matches
+    scores = state.get("scores", {})
+    events = state.get("events", {})
+    winners: dict[int, str] = {}   # match_id → winning team
+    losers: dict[int, str] = {}
+
+    for m in KNOCKOUT_MATCHES:
+        mid_str = str(m.match_id)
+        score_str = scores.get(mid_str)
+        if not score_str:
+            continue
+        event = events.get(mid_str, {})
+        t1 = event.get("team1", m.team1)
+        t2 = event.get("team2", m.team2)
+
+        if t1 not in TEAM_CN or t2 not in TEAM_CN:
+            continue
+
+        goals = _parse_score(score_str)
+        if goals is None:
+            continue
+
+        g1, g2 = goals
+        if g1 > g2:
+            winners[m.match_id] = t1
+            losers[m.match_id] = t2
+        elif g2 > g1:
+            winners[m.match_id] = t2
+            losers[m.match_id] = t1
+        else:
+            pen_match = score_str.strip().split("(")
+            if len(pen_match) > 1:
+                pen = pen_match[1].rstrip(")")
+                pen_parts = pen.replace("pen", "").strip().split("-")
+                if len(pen_parts) == 2:
+                    try:
+                        p1, p2 = int(pen_parts[0].strip()), int(pen_parts[1].strip())
+                        if p1 > p2:
+                            winners[m.match_id] = t1
+                            losers[m.match_id] = t2
+                        else:
+                            winners[m.match_id] = t2
+                            losers[m.match_id] = t1
+                    except ValueError:
+                        pass
+
+    # Now resolve each knockout match
+    for m in KNOCKOUT_MATCHES:
+        t1_resolved = _resolve_code(m.team1, pos_map, winners, losers, m.match_id)
+        t2_resolved = _resolve_code(m.team2, pos_map, winners, losers, m.match_id)
+
+        if t1_resolved != m.team1 or t2_resolved != m.team2:
+            mid_str = str(m.match_id)
+            event = events.get(mid_str, {})
+            old_t1 = event.get("team1", m.team1)
+            old_t2 = event.get("team2", m.team2)
+
+            if t1_resolved != old_t1 or t2_resolved != old_t2:
+                resolved[mid_str] = (t1_resolved, t2_resolved)
+
+    return resolved
+
+
+def _resolve_code(
+    code: str,
+    pos_map: dict[str, str],
+    winners: dict[int, str],
+    losers: dict[int, str],
+    current_match_id: int,
+) -> str:
+    """Resolve a placeholder code to a team name if possible."""
+    if code in TEAM_CN:
+        return code
+
+    if code.startswith("W"):
+        mid = int(code[1:])
+        return winners.get(mid, code)
+
+    if code.startswith("L"):
+        mid = int(code[1:])
+        return losers.get(mid, code)
+
+    # Position codes: "1A", "2C"
+    if len(code) == 2 and code[0] in "12" and code[1].isalpha():
+        return pos_map.get(code, code)
+
+    # Third-place codes: "3A/B/C/D/F"
+    if code.startswith("3") and "/" in code:
+        key = f"3_M{current_match_id}"
+        if key in pos_map:
+            return pos_map[key]
+        return code
+
+    return code
+
+# ---------------------------------------------------------------------------
+# CLI
+# ---------------------------------------------------------------------------
+
+ACTIONS = {
+    "init": run_init,
+    "update": run_update,
+}
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description="2026 FIFA World Cup — macOS Calendar Manager"
+    )
+    parser.add_argument(
+        "action", choices=ACTIONS.keys(),
+        help="init: write all 104 matches; update: refresh scores & bracket",
+    )
+    parser.add_argument(
+        "--my-teams", nargs="+", default=None,
+        help="Favorite teams to mark RED (Chinese or English names)",
+    )
+    parser.add_argument(
+        "--dry-run", action="store_true",
+        help="Preview without writing to calendar",
+    )
+    parser.add_argument(
+        "--yellow-max", type=int, default=3,
+        help="Max yellow (hot) matches per day (default: 3)",
+    )
+    parser.add_argument(
+        "--timezone", type=int, default=8,
+        help="UTC offset for local time (default: 8 for Beijing)",
+    )
+    parser.add_argument(
+        "--results-json", type=str, default=None,
+        help="Path to JSON file with match results (for update action)",
+    )
+    return parser
+
+
+def main():
+    parser = build_parser()
+    args = parser.parse_args()
+    ACTIONS[args.action](args)
+
+
+if __name__ == "__main__":
+    main()
