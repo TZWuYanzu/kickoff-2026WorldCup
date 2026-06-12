@@ -45,6 +45,22 @@ end tell'''
     return accounts
 
 
+def detect_default_account() -> Optional[str]:
+    """Auto-detect the best calendar account.
+    Prefers iCloud, then first available account.
+    Returns account name or None if no accounts found.
+    """
+    accounts = list_calendar_accounts()
+    if not accounts:
+        return None
+    if len(accounts) == 1:
+        return accounts[0]["name"]
+    for acct in accounts:
+        if "icloud" in acct["name"].lower() or "icloud" in acct["type"].lower():
+            return acct["name"]
+    return accounts[0]["name"]
+
+
 # ---------------------------------------------------------------------------
 # Calendar-level operations
 # ---------------------------------------------------------------------------
@@ -63,17 +79,30 @@ end tell'''
     return ok and result == "yes"
 
 
-def ensure_calendar(name: str, rgb: tuple[int, int, int]) -> bool:
+def ensure_calendar(
+    name: str, rgb: tuple[int, int, int], account: Optional[str] = None,
+) -> bool:
     """Create a calendar only if it doesn't already exist."""
     if calendar_exists(name):
         return True
-    return create_calendar(name, rgb)
+    return create_calendar(name, rgb, account)
 
 
-def create_calendar(name: str, rgb: tuple[int, int, int]) -> bool:
-    """Create a named calendar with the given RGB color (0-65535 per channel)."""
+def create_calendar(
+    name: str, rgb: tuple[int, int, int], account: Optional[str] = None,
+) -> bool:
+    """Create a named calendar with the given RGB color (0-65535 per channel).
+    If account is specified, creates under that account (required for multi-account setups).
+    """
     r, g, b = rgb
-    script = f'''tell application "Calendar"
+    if account:
+        script = f'''tell application "Calendar"
+    tell account "{_escape(account)}"
+        make new calendar with properties {{name:"{_escape(name)}", color:{{{r}, {g}, {b}}}}}
+    end tell
+end tell'''
+    else:
+        script = f'''tell application "Calendar"
     set newCal to make new calendar with properties {{name:"{_escape(name)}", color:{{{r}, {g}, {b}}}}}
 end tell'''
     ok, msg = _run_applescript(script)

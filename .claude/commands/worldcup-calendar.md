@@ -132,12 +132,14 @@ python3 add_to_calendar.py update
 
 - `--yellow-max N`: 每天最多 N 场黄色标注（默认 3）
 - `--timezone N`: UTC 偏移量（默认 8，即北京时间）
+- `--account NAME`: 指定日历账户（如 iCloud、Google），多账户用户可能需要此参数
 - `--dry-run`: 仅预览不写入
 
 ## 错误处理
 
 - 球队名无法识别: 运行 `python3 -c "from match_data import get_all_team_names; [print(f'{cn} / {en}') for en,cn in get_all_team_names()]"`
 - Calendar.app 权限被拒: 提示用户去「系统设置 > 隐私与安全 > 自动化」授权
+- 创建日历报错 -10822: 多账户问题，提示用户加 `--account iCloud`（或其他账户名）
 - WebSearch/WebFetch 均失败: 告知用户可手动创建 `latest_results.json` 文件，格式见上方
 
 ## 示例对话

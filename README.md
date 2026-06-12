@@ -25,9 +25,14 @@ python3 add_to_calendar.py init --my-teams Germany France
 
 # 更新比分（比赛开始后）
 python3 add_to_calendar.py update
+
+# 多账户用户：指定日历账户
+python3 add_to_calendar.py init --account iCloud
 ```
 
 首次运行需要授权 Calendar.app 访问权限（系统设置 > 隐私与安全 > 自动化）。
+
+> **多账户提示**：如果你的 Calendar.app 登录了多个账户（iCloud、Google、Exchange 等），程序会自动选择 iCloud 账户。如需写入其他账户，使用 `--account` 参数指定。
 
 ### Windows / Linux / Android 用户
 

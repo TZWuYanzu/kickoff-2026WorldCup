@@ -189,6 +189,29 @@ def _classify_knockout(
 # Calendar name for a given match + color
 # ---------------------------------------------------------------------------
 
+def _resolve_account(args: argparse.Namespace) -> str:
+    """Determine which calendar account to use.
+    Priority: --account flag > auto-detect (iCloud > first available).
+    """
+    if getattr(args, "account", None):
+        return args.account
+
+    account = cal.detect_default_account()
+    if account is None:
+        print("ERROR: 未检测到日历账户")
+        print("请确保 Calendar.app 已配置至少一个账户")
+        sys.exit(1)
+
+    accounts = cal.list_calendar_accounts()
+    if len(accounts) > 1:
+        print(f"  检测到 {len(accounts)} 个日历账户，自动选择: {account}")
+        print(f"  如需更改，请使用 --account 参数指定")
+        print(f"  可用账户: {', '.join(a['name'] for a in accounts)}")
+        print()
+
+    return account
+
+
 def cal_name_for(color: str) -> str:
     mapping = {
         "red": CAL_RED[0],
@@ -243,7 +266,8 @@ def run_init(args: argparse.Namespace) -> None:
         print("  [DRY RUN] 仅预览，不写入日历\n")
 
     # Ensure calendars exist (create only if missing, never delete)
-    if not args.dry_run:
+    if not args.dry_run and not args.ics:
+        account = _resolve_account(args)
         cals_needed = []
         if has_red:
             cals_needed.append(CAL_RED)
@@ -254,13 +278,13 @@ def run_init(args: argparse.Namespace) -> None:
         created_count = 0
         for name, rgb in cals_needed:
             if not cal.calendar_exists(name):
-                if cal.create_calendar(name, rgb):
+                if cal.create_calendar(name, rgb, account):
                     created_count += 1
                 else:
                     print(f"ERROR: failed to create calendar '{name}'")
                     sys.exit(1)
         if created_count > 0:
-            print(f"  新建 {created_count} 个日历\n")
+            print(f"  新建 {created_count} 个日历 (账户: {account})\n")
         elif not is_incremental:
             print(f"  日历已就绪\n")
 
@@ -564,7 +588,8 @@ def run_update(args: argparse.Namespace) -> None:
                 # Move event: delete from old calendar, create in new one
                 cal.delete_event_by_uid(old_cal, event_info["uid"])
                 _cal_rgb = {n: rgb for n, rgb in [CAL_RED, CAL_YELLOW, CAL_GREEN, CAL_BLUE]}
-                cal.ensure_calendar(new_cal, _cal_rgb.get(new_cal, (0, 20000, 65535)))
+                account = _resolve_account(args)
+                cal.ensure_calendar(new_cal, _cal_rgb.get(new_cal, (0, 20000, 65535)), account)
                 local_date, local_h, local_m_val = get_local_time(
                     m.utc_hour, m.utc_min, m.date_str, tz_offset
                 )
@@ -884,6 +909,10 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--ics", action="store_true",
         help="Export as .ics file instead of writing to macOS Calendar (cross-platform)",
+    )
+    parser.add_argument(
+        "--account", type=str, default=None,
+        help="Target calendar account name (e.g. 'iCloud'). Auto-detected if omitted.",
     )
     return parser
 
