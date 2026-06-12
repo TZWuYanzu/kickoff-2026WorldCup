@@ -22,6 +22,7 @@ from match_data import (
     resolve_third_place_assignment,
 )
 import calendar_engine as cal
+import ics_engine
 
 # ---------------------------------------------------------------------------
 # Constants
@@ -298,11 +299,62 @@ def run_init(args: argparse.Namespace) -> None:
     if not args.dry_run:
         save_state(state)
 
+    # Export .ics if requested
+    if args.ics:
+        _export_ics(state, tz_offset)
+
     print()
     print("=" * 60)
     mode = "[DRY RUN] " if args.dry_run else ""
     print(f"  {mode}完成! 新增 {counts['created']} 场, 已存在 {counts['skipped']} 场")
     print("=" * 60)
+
+
+def _export_ics(state: dict, tz_offset: int) -> None:
+    """Build and export .ics file from current state."""
+    ics_matches = []
+    for m in ALL_MATCHES:
+        mid_str = str(m.match_id)
+        ev = state.get("events", {}).get(mid_str, {})
+
+        t1 = ev.get("team1", m.team1)
+        t2 = ev.get("team2", m.team2)
+        score = ev.get("score")
+        t1_cn = TEAM_CN.get(t1, placeholder_to_cn(t1))
+        t2_cn = TEAM_CN.get(t2, placeholder_to_cn(t2))
+
+        if score:
+            title = f"⚽ {t1_cn} {score} {t2_cn}"
+        elif m.stage != "group":
+            stage_cn = STAGE_CN.get(m.stage, m.stage)
+            title = f"⚽ {stage_cn}: {t1_cn} vs {t2_cn}"
+        else:
+            title = f"⚽ {t1_cn} vs {t2_cn}"
+
+        local_date, local_h, local_m = get_local_time(
+            m.utc_hour, m.utc_min, m.date_str, tz_offset
+        )
+        stage_label = f"{m.group}组" if m.stage == "group" else STAGE_CN.get(m.stage, m.stage)
+        notes = f"{stage_label} | 北京时间 {fmt_time(local_h, local_m)} | {m.venue}"
+
+        ics_matches.append({
+            "match_id": m.match_id,
+            "title": title,
+            "date_str": m.date_str,
+            "utc_hour": m.utc_hour,
+            "utc_min": m.utc_min,
+            "venue": m.venue,
+            "notes": notes,
+        })
+
+    path = ics_engine.generate_ics(ics_matches)
+    print(f"\n  📄 已导出: {path}")
+
+    import platform
+    if platform.system() == "Darwin":
+        import subprocess
+        subprocess.run(["open", path], check=False)
+        print("  已自动打开 .ics 文件")
 
 
 def _write_match_incremental(
@@ -558,6 +610,9 @@ def run_update(args: argparse.Namespace) -> None:
 
     if not args.dry_run:
         save_state(state)
+
+    if args.ics:
+        _export_ics(state, tz_offset)
 
     print()
     print("=" * 60)
@@ -830,6 +885,10 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--results-json", type=str, default=None,
         help="Path to JSON file with match results (for update action)",
+    )
+    parser.add_argument(
+        "--ics", action="store_true",
+        help="Export as .ics file instead of writing to macOS Calendar (cross-platform)",
     )
     return parser
 
