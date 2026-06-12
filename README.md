@@ -10,36 +10,56 @@
 - 比分更新后日历标题变为 `⚽ 墨西哥 2-0 南非`
 - 小组赛结束后自动推演淘汰赛对阵
 
-## 平台支持
+## 使用方式
 
-| 平台 | 方式 |
-|------|------|
-| macOS / iOS | 直接写入 Calendar.app，iCloud 自动同步到 iPhone |
-| Windows / Android / 其他 | 导出 `.ics` 文件，双击导入任意日历应用 |
+### macOS 用户
 
-## 快速开始
+直接写入系统日历，通过 iCloud 自动同步到 iPhone/iPad：
+
+```bash
+# 写入全部 104 场比赛
+python3 add_to_calendar.py init
+
+# 指定关注球队（标红）
+python3 add_to_calendar.py init --my-teams Germany France
+
+# 更新比分（比赛开始后）
+python3 add_to_calendar.py update
+```
+
+首次运行需要授权 Calendar.app 访问权限（系统设置 > 隐私与安全 > 自动化）。
+
+### Windows / Linux / Android 用户
+
+通过导出 `.ics` 文件导入到任意日历应用：
+
+```bash
+# 导出 .ics 文件
+python3 add_to_calendar.py init --ics
+
+# 更新比分后重新导出
+python3 add_to_calendar.py update --ics
+```
+
+导出后双击 `worldcup2026.ics` 即可导入到系统日历。各平台操作：
+
+| 平台 | 导入方式 |
+|------|---------|
+| Windows | 双击 .ics 文件 → Outlook / Windows 日历自动打开导入 |
+| Android | 将 .ics 发送到手机 → 点击打开 → Google 日历导入 |
+| iOS（无 iCloud） | 将 .ics 通过 AirDrop/邮件发到手机 → 点击导入 |
+| Google Calendar | 打开 Google Calendar 网页 → 设置 → 导入 .ics 文件 |
+
+更新比分后重新执行 `--ics` 导出并再次导入，日历会自动覆盖旧事件（通过 UID 去重）。
 
 ### Claude Code Skill（推荐）
+
+在 Claude Code 中使用自然语言操作：
 
 ```
 /worldcup-calendar                    # 写入全部赛程
 /worldcup-calendar 我喜欢德国和法国    # 标记关注球队
-/worldcup-calendar 更新比分            # 抓取最新比分并更新
-```
-
-### 命令行
-
-```bash
-# macOS：直接写入系统日历
-python3 add_to_calendar.py init
-python3 add_to_calendar.py init --my-teams Germany France
-
-# 跨平台：导出 .ics 文件
-python3 add_to_calendar.py init --ics
-
-# 更新比分
-python3 add_to_calendar.py update
-python3 add_to_calendar.py update --ics    # 同时更新 .ics 文件
+/worldcup-calendar 更新比分            # 自动抓取最新比分并更新
 ```
 
 ## 更新比分
