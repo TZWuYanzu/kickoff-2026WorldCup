@@ -55,20 +55,29 @@ def fmt_time(hour: int, minute: int) -> str:
     return f"{hour:02d}:{minute:02d}"
 
 # ---------------------------------------------------------------------------
-# Color classification (group stage only — knockout uses blue)
+# Color classification
 # ---------------------------------------------------------------------------
 
 def classify_match(
     match: Match, my_teams: set[str], hot_teams: set[str], tz_offset: int,
 ) -> str:
-    if my_teams and (match.team1 in my_teams or match.team2 in my_teams):
+    """Classify a match color. For knockout with unresolved placeholders, returns 'blue'."""
+    t1_is_real = match.team1 in TEAM_CN
+    t2_is_real = match.team2 in TEAM_CN
+
+    if my_teams and ((t1_is_real and match.team1 in my_teams) or
+                     (t2_is_real and match.team2 in my_teams)):
         return "red"
-    if match.team1 in hot_teams or match.team2 in hot_teams:
+    if (t1_is_real and match.team1 in hot_teams) or \
+       (t2_is_real and match.team2 in hot_teams):
         _, local_h, local_m = get_local_time(
             match.utc_hour, match.utc_min, match.date_str, tz_offset
         )
         if local_h * 60 + local_m >= 7 * 60:
             return "yellow_candidate"
+
+    if match.stage != "group":
+        return "blue"
     return "green"
 
 
@@ -159,6 +168,23 @@ def resolve_team_list(raw_names: list[str]) -> list[str]:
     return resolved
 
 # ---------------------------------------------------------------------------
+# Knockout color classification (for resolved teams)
+# ---------------------------------------------------------------------------
+
+def _classify_knockout(
+    team1: str, team2: str, my_teams: set[str], hot_teams: set[str],
+) -> str:
+    """Classify knockout match color based on resolved team names."""
+    t1_real = team1 in TEAM_CN
+    t2_real = team2 in TEAM_CN
+    if my_teams and ((t1_real and team1 in my_teams) or
+                     (t2_real and team2 in my_teams)):
+        return "red"
+    if (t1_real and team1 in hot_teams) or (t2_real and team2 in hot_teams):
+        return "yellow"
+    return "blue"
+
+# ---------------------------------------------------------------------------
 # Calendar name for a given match + color
 # ---------------------------------------------------------------------------
 
@@ -183,14 +209,21 @@ def run_init(args: argparse.Namespace) -> None:
     hot_teams = DEFAULT_HOT_TEAMS - my_teams
     tz_offset = args.timezone
 
+    # Load existing state for incremental mode
+    existing_state = load_state()
+    existing_events = existing_state.get("events", {}) if existing_state else {}
+
     # Compute colors for group matches
     group_colors = compute_colors(GROUP_MATCHES, my_teams, hot_teams, tz_offset, args.yellow_max)
 
     has_red = any(c == "red" for c in group_colors)
     has_yellow = any(c == "yellow" for c in group_colors)
 
+    is_incremental = len(existing_events) > 0
+    mode_label = "增量补充" if is_incremental else "全量写入"
+
     print("=" * 60)
-    print("2026 FIFA 世界杯 — 全赛程添加至 macOS 日历")
+    print(f"2026 FIFA 世界杯 — {mode_label}赛程至 macOS 日历")
     print("=" * 60)
     print()
     if my_teams:
@@ -201,27 +234,37 @@ def run_init(args: argparse.Namespace) -> None:
     print(f"  🟢 其余小组赛")
     print(f"  🔵 淘汰赛 (32强→决赛)")
     print(f"  🌏 时区: UTC+{tz_offset} | 黄色每天上限: {args.yellow_max}")
+    if is_incremental:
+        print(f"  📋 已有 {len(existing_events)} 场事件，仅补充缺失")
     print()
 
     if args.dry_run:
         print("  [DRY RUN] 仅预览，不写入日历\n")
 
-    # Create calendars
+    # Ensure calendars exist (create only if missing, never delete)
     if not args.dry_run:
-        cals = []
+        cals_needed = []
         if has_red:
-            cals.append(CAL_RED)
+            cals_needed.append(CAL_RED)
         if has_yellow:
-            cals.append(CAL_YELLOW)
-        cals.append(CAL_GREEN)
-        cals.append(CAL_BLUE)
-        cal.delete_calendar("世界杯-重点场次")
-        if not cal.ensure_calendars(cals):
-            print("ERROR: failed to create calendars")
-            sys.exit(1)
-        print(f"  已创建 {len(cals)} 个日历\n")
+            cals_needed.append(CAL_YELLOW)
+        cals_needed.append(CAL_GREEN)
+        cals_needed.append(CAL_BLUE)
+        created_count = 0
+        for name, rgb in cals_needed:
+            if not cal.calendar_exists(name):
+                if cal.create_calendar(name, rgb):
+                    created_count += 1
+                else:
+                    print(f"ERROR: failed to create calendar '{name}'")
+                    sys.exit(1)
+        if created_count > 0:
+            print(f"  新建 {created_count} 个日历\n")
+        elif not is_incremental:
+            print(f"  日历已就绪\n")
 
-    state = {
+    # Preserve existing state, merge in new events
+    state = existing_state or {
         "my_teams": sorted(my_teams),
         "hot_teams": sorted(hot_teams),
         "timezone_offset": tz_offset,
@@ -229,49 +272,50 @@ def run_init(args: argparse.Namespace) -> None:
         "scores": {},
         "standings": {},
     }
+    state["my_teams"] = sorted(my_teams)
+    state["hot_teams"] = sorted(hot_teams)
+    state["timezone_offset"] = tz_offset
 
-    counts = {"red": 0, "yellow": 0, "green": 0, "blue": 0}
+    counts = {"created": 0, "skipped": 0}
 
     # ── Group stage ──
     print("── 小组赛 (72场) ──\n")
     for i, m in enumerate(GROUP_MATCHES):
         color = group_colors[i]
-        _write_match(m, color, state, tz_offset, args.dry_run, counts,
-                     total_label=f"{m.match_id:02d}/104")
+        _write_match_incremental(
+            m, color, state, tz_offset, args.dry_run, counts,
+            total_label=f"{m.match_id:02d}/104",
+        )
 
     # ── Knockout stage ──
     print("\n── 淘汰赛 (32场) ──\n")
     for m in KNOCKOUT_MATCHES:
-        _write_match(m, "blue", state, tz_offset, args.dry_run, counts,
-                     total_label=f"{m.match_id}/104")
+        _write_match_incremental(
+            m, "blue", state, tz_offset, args.dry_run, counts,
+            total_label=f"{m.match_id}/104",
+        )
 
     if not args.dry_run:
         save_state(state)
 
     print()
     print("=" * 60)
-    total = sum(counts.values())
-    mode = "[DRY RUN] 预览" if args.dry_run else "完成"
-    print(f"  {mode}! 共 {total} 场比赛")
-    if has_red:
-        print(f"  🔴 我的主队 (红色): {counts['red']} 场")
-    if has_yellow:
-        print(f"  🟡 热门场次 (黄色): {counts['yellow']} 场")
-    print(f"  🟢 一般场次 (绿色): {counts['green']} 场")
-    print(f"  🔵 淘汰赛 (蓝色): {counts['blue']} 场")
+    mode = "[DRY RUN] " if args.dry_run else ""
+    print(f"  {mode}完成! 新增 {counts['created']} 场, 已存在 {counts['skipped']} 场")
     print("=" * 60)
 
 
-def _write_match(
+def _write_match_incremental(
     m: Match, color: str, state: dict, tz_offset: int,
     dry_run: bool, counts: dict, total_label: str,
 ) -> None:
+    mid_str = str(m.match_id)
+    existing = state["events"].get(mid_str)
+
     local_date, local_h, local_m = get_local_time(
         m.utc_hour, m.utc_min, m.date_str, tz_offset
     )
-    icon = COLOR_ICON[color]
-    target_cal = cal_name_for(color)
-    title = match_title_cn(m, include_score=False)
+    time_str = fmt_time(local_h, local_m)
 
     if m.stage == "group":
         stage_label = f"{m.group}组"
@@ -280,12 +324,26 @@ def _write_match(
 
     t1_cn = TEAM_CN.get(m.team1, placeholder_to_cn(m.team1))
     t2_cn = TEAM_CN.get(m.team2, placeholder_to_cn(m.team2))
+
+    # Skip if event already exists in calendar
+    if existing and existing.get("uid"):
+        icon = "⏭️"
+        print(
+            f"{icon} [{total_label}] {stage_label}: "
+            f"{t1_cn} vs {t2_cn} | 已存在"
+        )
+        counts["skipped"] += 1
+        return
+
+    icon = COLOR_ICON[color]
+    target_cal = cal_name_for(color)
+    title = match_title_cn(m, include_score=False)
+    notes = f"{stage_label} | 北京时间 {time_str} | {m.venue}"
+
     print(
         f"{icon} [{total_label}] {stage_label}: "
-        f"{t1_cn} vs {t2_cn} | 北京 {local_date} {fmt_time(local_h, local_m)}"
+        f"{t1_cn} vs {t2_cn} | 北京 {local_date} {time_str}"
     )
-
-    notes = f"{stage_label} | 北京时间 {fmt_time(local_h, local_m)} | {m.venue}"
 
     if not dry_run:
         year, month, _ = local_date.split("-")
@@ -305,8 +363,8 @@ def _write_match(
             notes=notes,
         )
         if uid:
-            counts[color] += 1
-            state["events"][str(m.match_id)] = {
+            counts["created"] += 1
+            state["events"][mid_str] = {
                 "match_id": m.match_id,
                 "stage": m.stage,
                 "calendar_name": target_cal,
@@ -317,7 +375,7 @@ def _write_match(
                 "score": None,
             }
     else:
-        counts[color] += 1
+        counts["created"] += 1
 
 # ---------------------------------------------------------------------------
 # Action: update
@@ -446,18 +504,57 @@ def run_update(args: argparse.Namespace) -> None:
         else:
             new_title = f"⚽ {stage_cn}: {t1_cn} vs {t2_cn}"
 
+        # Re-classify color now that teams are known
+        my_teams = set(state.get("my_teams", []))
+        hot_teams = set(state.get("hot_teams", []))
+        new_color = _classify_knockout(new_t1, new_t2, my_teams, hot_teams)
+        old_color = event_info.get("color", "blue")
+        old_cal = event_info["calendar_name"]
+        new_cal = cal_name_for(new_color)
+
         if not args.dry_run:
-            ok = cal.update_event_summary(
-                event_info["calendar_name"], event_info["uid"], new_title
-            )
-            if ok:
-                updated_brackets += 1
-                print(f"  ✅ M{mid}: {new_title}")
+            if new_color != old_color:
+                # Move event: delete from old calendar, create in new one
+                cal.delete_event_by_uid(old_cal, event_info["uid"])
+                _cal_rgb = {n: rgb for n, rgb in [CAL_RED, CAL_YELLOW, CAL_GREEN, CAL_BLUE]}
+                cal.ensure_calendar(new_cal, _cal_rgb.get(new_cal, (0, 20000, 65535)))
+                local_date, local_h, local_m_val = get_local_time(
+                    m.utc_hour, m.utc_min, m.date_str, tz_offset
+                )
+                year, month, _ = local_date.split("-")
+                day = int(local_date.split("-")[2])
+                end_h = local_h + 2
+                end_day = day
+                if end_h >= 24:
+                    end_h -= 24
+                    end_day += 1
+                notes = f"{stage_cn} | 北京时间 {fmt_time(local_h, local_m_val)} | {m.venue}"
+                new_uid = cal.add_event(
+                    calendar_name=new_cal, title=new_title,
+                    start=(int(year), int(month), day, local_h, local_m_val),
+                    end=(int(year), int(month), end_day, end_h, local_m_val),
+                    location=m.venue, notes=notes,
+                )
+                if new_uid:
+                    event_info["uid"] = new_uid
+                    event_info["calendar_name"] = new_cal
+                    event_info["color"] = new_color
+                    color_icon = COLOR_ICON[new_color]
+                    updated_brackets += 1
+                    print(f"  {color_icon} M{mid}: {new_title} (→{new_cal})")
+                else:
+                    print(f"  ❌ M{mid}: 移动日历失败")
             else:
-                print(f"  ❌ M{mid}: 更新失败")
+                ok = cal.update_event_summary(old_cal, event_info["uid"], new_title)
+                if ok:
+                    updated_brackets += 1
+                    print(f"  ✅ M{mid}: {new_title}")
+                else:
+                    print(f"  ❌ M{mid}: 更新失败")
         else:
             updated_brackets += 1
-            print(f"  [DRY] M{mid}: {new_title}")
+            color_tag = f" →{COLOR_ICON[new_color]}" if new_color != old_color else ""
+            print(f"  [DRY] M{mid}: {new_title}{color_tag}")
 
     if not args.dry_run:
         save_state(state)

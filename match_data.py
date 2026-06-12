@@ -329,11 +329,9 @@ def _get_match(match_id: int) -> Optional[Match]:
 
 def match_title_cn(match: Match, include_score: bool = True) -> str:
     """Generate a Chinese display title for a match.
-    Group stage:  "⚽ 墨西哥 vs 南非"          (pre-match)
-                  "⚽ 墨西哥 1-2 南非"          (post-match with score)
-    Knockout:     "⚽ 32强赛: A组第1 vs C/E/F/H/I组第3"  (before teams known)
-                  "⚽ 32强赛: 法国 vs 德国"               (teams resolved)
-                  "⚽ 法国 2-1 德国"                      (post-match)
+    Pre-match:    "⚽ 墨西哥 vs 南非"
+    Post-match:   "⚽ 墨西哥 2-0 南非"
+    Knockout:     "⚽ 32强赛: A组第1 vs 最佳第3(C/E/F/H/I)"
     """
     t1 = TEAM_CN.get(match.team1, placeholder_to_cn(match.team1))
     t2 = TEAM_CN.get(match.team2, placeholder_to_cn(match.team2))

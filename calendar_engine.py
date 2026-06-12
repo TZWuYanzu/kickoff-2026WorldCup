@@ -49,6 +49,27 @@ end tell'''
 # Calendar-level operations
 # ---------------------------------------------------------------------------
 
+def calendar_exists(name: str) -> bool:
+    """Check if a calendar with the given name exists."""
+    script = f'''tell application "Calendar"
+    try
+        set c to first calendar whose name is "{_escape(name)}"
+        return "yes"
+    on error
+        return "no"
+    end try
+end tell'''
+    ok, result = _run_applescript(script)
+    return ok and result == "yes"
+
+
+def ensure_calendar(name: str, rgb: tuple[int, int, int]) -> bool:
+    """Create a calendar only if it doesn't already exist."""
+    if calendar_exists(name):
+        return True
+    return create_calendar(name, rgb)
+
+
 def create_calendar(name: str, rgb: tuple[int, int, int]) -> bool:
     """Create a named calendar with the given RGB color (0-65535 per channel)."""
     r, g, b = rgb
