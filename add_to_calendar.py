@@ -520,10 +520,13 @@ def run_update(args: argparse.Namespace) -> None:
         new_title = f"⚽ {t1_cn} {score} {t2_cn}"
 
         if not args.dry_run:
-            ok = cal.update_event_summary(
-                event_info["calendar_name"], event_info["uid"], new_title
+            ok, resolved_uid = cal.update_event_by_uid_or_title(
+                event_info["calendar_name"], event_info.get("uid"),
+                t1_cn, t2_cn, new_title,
             )
             if ok:
+                if resolved_uid and resolved_uid != event_info.get("uid"):
+                    event_info["uid"] = resolved_uid
                 updated_scores += 1
                 print(f"  ✅ M{mid}: {new_title}")
             else:
@@ -617,8 +620,12 @@ def run_update(args: argparse.Namespace) -> None:
                 else:
                     print(f"  ❌ M{mid}: 移动日历失败")
             else:
-                ok = cal.update_event_summary(old_cal, event_info["uid"], new_title)
+                ok, resolved_uid = cal.update_event_by_uid_or_title(
+                    old_cal, event_info.get("uid"), t1_cn, t2_cn, new_title,
+                )
                 if ok:
+                    if resolved_uid and resolved_uid != event_info.get("uid"):
+                        event_info["uid"] = resolved_uid
                     updated_brackets += 1
                     print(f"  ✅ M{mid}: {new_title}")
                 else:

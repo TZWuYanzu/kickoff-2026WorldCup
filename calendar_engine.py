@@ -224,6 +224,58 @@ end tell'''
     return ok and result == "ok"
 
 
+def find_event_by_teams(
+    calendar_name: str, team1_cn: str, team2_cn: str
+) -> Optional[str]:
+    """Find an event whose summary contains both team names. Returns UID or None.
+    Works regardless of title format ("A vs B" or "A 2-0 B").
+    """
+    script = f'''tell application "Calendar"
+    try
+        set targetCal to first calendar whose name is "{_escape(calendar_name)}"
+        set evts to every event of targetCal whose summary contains "{_escape(team1_cn)}"
+        repeat with e in evts
+            if summary of e contains "{_escape(team2_cn)}" then
+                return uid of e
+            end if
+        end repeat
+    end try
+    return "not_found"
+end tell'''
+    ok, result = _run_applescript(script)
+    if ok and result and result != "not_found":
+        return result
+    return None
+
+
+def update_event_by_uid_or_title(
+    calendar_name: str,
+    uid: Optional[str],
+    team1_cn: str,
+    team2_cn: str,
+    new_summary: str,
+    new_notes: Optional[str] = None,
+) -> tuple[bool, Optional[str]]:
+    """Try UID first; on failure, fall back to team-name search.
+    Returns (success, resolved_uid). Auto-heals stale UIDs.
+    """
+    if uid:
+        ok = update_event_summary(calendar_name, uid, new_summary)
+        if ok:
+            if new_notes is not None:
+                update_event_notes(calendar_name, uid, new_notes)
+            return True, uid
+
+    resolved = find_event_by_teams(calendar_name, team1_cn, team2_cn)
+    if not resolved:
+        return False, None
+
+    ok1 = update_event_summary(calendar_name, resolved, new_summary)
+    if new_notes is not None:
+        update_event_notes(calendar_name, resolved, new_notes)
+    return ok1, resolved
+
+
 def delete_event_by_uid(calendar_name: str, uid: str) -> bool:
     """Delete a single event by UID."""
     script = f'''tell application "Calendar"
