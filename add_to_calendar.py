@@ -16,6 +16,7 @@ from typing import Optional
 from match_data import (
     TEAM_CN, CN_TO_EN, DEFAULT_HOT_TEAMS, STAGE_CN,
     GROUP_MATCHES, KNOCKOUT_MATCHES, ALL_MATCHES,
+    MATCH_BY_ID, NEXT_ROUNDS,
     THIRD_PLACE_POOLS,
     Match, resolve_team_name, get_all_team_names,
     match_title_cn, placeholder_to_cn,
@@ -174,6 +175,7 @@ def resolve_team_list(raw_names: list[str]) -> list[str]:
 
 def _classify_knockout(
     team1: str, team2: str, my_teams: set[str], hot_teams: set[str],
+    default: str = "blue",
 ) -> str:
     """Classify knockout match color based on resolved team names."""
     t1_real = team1 in TEAM_CN
@@ -183,7 +185,7 @@ def _classify_knockout(
         return "red"
     if (t1_real and team1 in hot_teams) or (t2_real and team2 in hot_teams):
         return "yellow"
-    return "blue"
+    return default
 
 # ---------------------------------------------------------------------------
 # Calendar name for a given match + color
@@ -210,6 +212,13 @@ def _resolve_account(args: argparse.Namespace) -> str:
         print()
 
     return account
+
+
+def _try_resolve_account(args: argparse.Namespace) -> Optional[str]:
+    """Non-fatal account detection. Returns None if detection fails."""
+    if getattr(args, "account", None):
+        return args.account
+    return cal.detect_default_account()
 
 
 def cal_name_for(color: str) -> str:
@@ -588,37 +597,48 @@ def run_update(args: argparse.Namespace) -> None:
 
         if not args.dry_run:
             if new_color != old_color:
-                # Move event: delete from old calendar, create in new one
-                cal.delete_event_by_uid(old_cal, event_info["uid"])
-                _cal_rgb = {n: rgb for n, rgb in [CAL_RED, CAL_YELLOW, CAL_GREEN, CAL_BLUE]}
-                account = _resolve_account(args)
-                cal.ensure_calendar(new_cal, _cal_rgb.get(new_cal, (0, 20000, 65535)), account)
-                local_date, local_h, local_m_val = get_local_time(
-                    m.utc_hour, m.utc_min, m.date_str, tz_offset
-                )
-                year, month, _ = local_date.split("-")
-                day = int(local_date.split("-")[2])
-                end_h = local_h + 2
-                end_day = day
-                if end_h >= 24:
-                    end_h -= 24
-                    end_day += 1
-                notes = f"{stage_cn} | 北京时间 {fmt_time(local_h, local_m_val)} | {m.venue}"
-                new_uid = cal.add_event(
-                    calendar_name=new_cal, title=new_title,
-                    start=(int(year), int(month), day, local_h, local_m_val),
-                    end=(int(year), int(month), end_day, end_h, local_m_val),
-                    location=m.venue, notes=notes,
-                )
-                if new_uid:
-                    event_info["uid"] = new_uid
-                    event_info["calendar_name"] = new_cal
-                    event_info["color"] = new_color
-                    color_icon = COLOR_ICON[new_color]
-                    updated_brackets += 1
-                    print(f"  {color_icon} M{mid}: {new_title} (→{new_cal})")
+                account = _try_resolve_account(args)
+                if account:
+                    cal.delete_event_by_uid(old_cal, event_info["uid"])
+                    _cal_rgb = {n: rgb for n, rgb in [CAL_RED, CAL_YELLOW, CAL_GREEN, CAL_BLUE]}
+                    cal.ensure_calendar(new_cal, _cal_rgb.get(new_cal, (0, 20000, 65535)), account)
+                    local_date, local_h, local_m_val = get_local_time(
+                        m.utc_hour, m.utc_min, m.date_str, tz_offset
+                    )
+                    year, month, _ = local_date.split("-")
+                    day = int(local_date.split("-")[2])
+                    end_h = local_h + 2
+                    end_day = day
+                    if end_h >= 24:
+                        end_h -= 24
+                        end_day += 1
+                    notes = f"{stage_cn} | 北京时间 {fmt_time(local_h, local_m_val)} | {m.venue}"
+                    new_uid = cal.add_event(
+                        calendar_name=new_cal, title=new_title,
+                        start=(int(year), int(month), day, local_h, local_m_val),
+                        end=(int(year), int(month), end_day, end_h, local_m_val),
+                        location=m.venue, notes=notes,
+                    )
+                    if new_uid:
+                        event_info["uid"] = new_uid
+                        event_info["calendar_name"] = new_cal
+                        event_info["color"] = new_color
+                        color_icon = COLOR_ICON[new_color]
+                        updated_brackets += 1
+                        print(f"  {color_icon} M{mid}: {new_title} (→{new_cal})")
+                    else:
+                        print(f"  ❌ M{mid}: 移动日历失败")
                 else:
-                    print(f"  ❌ M{mid}: 移动日历失败")
+                    ok, resolved_uid = cal.update_event_by_uid_or_title(
+                        old_cal, event_info.get("uid"), t1_cn, t2_cn, new_title,
+                    )
+                    if ok:
+                        if resolved_uid and resolved_uid != event_info.get("uid"):
+                            event_info["uid"] = resolved_uid
+                        updated_brackets += 1
+                        print(f"  ✅ M{mid}: {new_title} (保留原日历)")
+                    else:
+                        print(f"  ❌ M{mid}: 更新失败")
             else:
                 ok, resolved_uid = cal.update_event_by_uid_or_title(
                     old_cal, event_info.get("uid"), t1_cn, t2_cn, new_title,
@@ -649,10 +669,77 @@ def run_update(args: argparse.Namespace) -> None:
 
 
 def _find_match(match_id: int) -> Optional[Match]:
-    for m in ALL_MATCHES:
-        if m.match_id == match_id:
-            return m
-    return None
+    return MATCH_BY_ID.get(match_id)
+
+
+def _determine_winner(
+    score_str: str, team1: str, team2: str,
+) -> tuple[Optional[str], Optional[str]]:
+    """Determine winner and loser from a knockout score string.
+    Supports: "2-1", "1-1(4-3p)", "2-2(3-1p)", "1-1(2-1aet)".
+    Returns (winner, loser) or (None, None).
+    """
+    score_str = score_str.strip()
+
+    if "(" in score_str:
+        paren = score_str.split("(")[1].rstrip(")")
+
+        if paren.endswith("p"):
+            parts = paren[:-1].strip().split("-")
+            if len(parts) == 2:
+                try:
+                    p1, p2 = int(parts[0].strip()), int(parts[1].strip())
+                    return (team1, team2) if p1 > p2 else (team2, team1)
+                except ValueError:
+                    pass
+
+        elif paren.endswith("aet"):
+            parts = paren[:-3].strip().split("-")
+            if len(parts) == 2:
+                try:
+                    a1, a2 = int(parts[0].strip()), int(parts[1].strip())
+                    return (team1, team2) if a1 > a2 else (team2, team1)
+                except ValueError:
+                    pass
+
+        else:
+            parts = paren.replace("pen", "").strip().split("-")
+            if len(parts) == 2:
+                try:
+                    p1, p2 = int(parts[0].strip()), int(parts[1].strip())
+                    return (team1, team2) if p1 > p2 else (team2, team1)
+                except ValueError:
+                    pass
+
+    parts = score_str.split("-")
+    if len(parts) == 2:
+        try:
+            g1, g2 = int(parts[0].strip()), int(parts[1].strip())
+            if g1 > g2:
+                return team1, team2
+            elif g2 > g1:
+                return team2, team1
+        except ValueError:
+            pass
+
+    return None, None
+
+
+def _resolve_winner_loser(
+    code: str, winners: dict[int, str], losers: dict[int, str],
+) -> str:
+    """Resolve a W/L placeholder code to a team name if available."""
+    if code.startswith("W"):
+        try:
+            return winners.get(int(code[1:]), code)
+        except ValueError:
+            return code
+    if code.startswith("L"):
+        try:
+            return losers.get(int(code[1:]), code)
+        except ValueError:
+            return code
+    return code
 
 # ---------------------------------------------------------------------------
 # Standings computation
@@ -876,12 +963,426 @@ def _resolve_code(
     return code
 
 # ---------------------------------------------------------------------------
+# Action: add-knockout
+# ---------------------------------------------------------------------------
+
+def run_add_knockout(args: argparse.Namespace) -> None:
+    """Add knockout stage matches (32 matches) to macOS Calendar."""
+    state = load_state()
+    if not state:
+        state = {
+            "my_teams": [],
+            "hot_teams": sorted(DEFAULT_HOT_TEAMS),
+            "timezone_offset": args.timezone,
+            "events": {},
+            "scores": {},
+            "standings": {},
+        }
+
+    tz_offset = state.get("timezone_offset", 8)
+    my_teams = set(state.get("my_teams", []))
+    hot_teams = set(state.get("hot_teams", []))
+
+    print("=" * 60)
+    print("2026 FIFA 世界杯 — 添加淘汰赛赛程 (32场)")
+    print("=" * 60)
+    print()
+
+    if args.dry_run:
+        print("  [DRY RUN] 仅预览，不写入日历\n")
+
+    if not args.dry_run:
+        account = _resolve_account(args)
+        for name, rgb in [CAL_RED, CAL_YELLOW, CAL_GREEN]:
+            cal.ensure_calendar(name, rgb, account)
+
+    counts = {"created": 0, "skipped": 0}
+
+    for m in KNOCKOUT_MATCHES:
+        mid_str = str(m.match_id)
+        existing = state["events"].get(mid_str)
+
+        local_date, local_h, local_m_val = get_local_time(
+            m.utc_hour, m.utc_min, m.date_str, tz_offset
+        )
+        time_str = fmt_time(local_h, local_m_val)
+        stage_cn = STAGE_CN.get(m.stage, m.stage)
+
+        resolved_t1 = existing.get("team1", m.team1) if existing else m.team1
+        resolved_t2 = existing.get("team2", m.team2) if existing else m.team2
+
+        t1_cn = TEAM_CN.get(resolved_t1, placeholder_to_cn(resolved_t1))
+        t2_cn = TEAM_CN.get(resolved_t2, placeholder_to_cn(resolved_t2))
+
+        if existing and existing.get("uid"):
+            print(
+                f"⏭️ [M{m.match_id}/104] {stage_cn}: "
+                f"{t1_cn} vs {t2_cn} | 已存在"
+            )
+            counts["skipped"] += 1
+            continue
+
+        color = _classify_knockout(
+            resolved_t1, resolved_t2, my_teams, hot_teams, default="green"
+        )
+        target_cal = cal_name_for(color)
+
+        score = existing.get("score") if existing else None
+        if score:
+            title = f"⚽ {t1_cn} {score} {t2_cn}"
+        else:
+            title = f"⚽ {stage_cn}: {t1_cn} vs {t2_cn}"
+
+        notes = f"{stage_cn} | 北京时间 {time_str} | {m.venue}"
+
+        icon = COLOR_ICON[color]
+        print(
+            f"{icon} [M{m.match_id}/104] {stage_cn}: "
+            f"{t1_cn} vs {t2_cn} | 北京 {local_date} {time_str}"
+        )
+
+        if not args.dry_run:
+            year, month, _ = local_date.split("-")
+            day = int(local_date.split("-")[2])
+
+            end_min = local_m_val + 30
+            end_h = local_h + 2
+            end_day = day
+            if end_min >= 60:
+                end_min -= 60
+                end_h += 1
+            if end_h >= 24:
+                end_h -= 24
+                end_day += 1
+
+            uid = cal.add_event(
+                calendar_name=target_cal,
+                title=title,
+                start=(int(year), int(month), day, local_h, local_m_val),
+                end=(int(year), int(month), end_day, end_h, end_min),
+                location=m.venue,
+                notes=notes,
+            )
+            if uid:
+                counts["created"] += 1
+                state["events"][mid_str] = {
+                    "match_id": m.match_id,
+                    "stage": m.stage,
+                    "calendar_name": target_cal,
+                    "color": color,
+                    "uid": uid,
+                    "team1": resolved_t1,
+                    "team2": resolved_t2,
+                    "score": score,
+                }
+        else:
+            counts["created"] += 1
+
+    if not args.dry_run:
+        save_state(state)
+
+    print()
+    print("=" * 60)
+    mode = "[DRY RUN] " if args.dry_run else ""
+    print(f"  {mode}完成! 新增 {counts['created']} 场, 已存在 {counts['skipped']} 场")
+    print("=" * 60)
+
+# ---------------------------------------------------------------------------
+# Action: update-scores
+# ---------------------------------------------------------------------------
+
+def run_update_scores(args: argparse.Namespace) -> None:
+    """Update match scores from inline args (73:0-2) or --results-json."""
+    state = load_state()
+    if not state:
+        print("ERROR: 未找到 calendar_state.json，请先运行 init")
+        sys.exit(1)
+
+    tz_offset = state.get("timezone_offset", 8)
+
+    results: dict[str, dict] = {}
+    if args.extra_args:
+        for arg in args.extra_args:
+            if ":" not in arg:
+                print(f"ERROR: 无效格式 '{arg}'，应为 match_id:score (如 73:0-2)")
+                sys.exit(1)
+            mid_str, score = arg.split(":", 1)
+            results[mid_str] = {"score": score}
+    elif args.results_json:
+        with open(args.results_json, "r", encoding="utf-8") as f:
+            results = json.load(f)
+    else:
+        print("ERROR: 请提供比分参数 (如 73:0-2) 或 --results-json")
+        sys.exit(1)
+
+    print("=" * 60)
+    print("2026 FIFA 世界杯 — 更新比分")
+    print("=" * 60)
+    print()
+
+    if args.dry_run:
+        print("  [DRY RUN] 仅预览，不写入日历\n")
+
+    updated = 0
+
+    for mid_str, result_data in sorted(results.items(), key=lambda x: int(x[0])):
+        mid = int(mid_str)
+        score = result_data.get("score") if isinstance(result_data, dict) else str(result_data)
+        if not score:
+            continue
+
+        match = MATCH_BY_ID.get(mid)
+        if not match:
+            print(f"  ⚠️  M{mid}: 未找到比赛数据")
+            continue
+
+        event_info = state["events"].get(mid_str)
+        if not event_info:
+            print(f"  ⚠️  M{mid}: 日历中无此事件，跳过")
+            continue
+
+        old_score = event_info.get("score")
+        if old_score == score:
+            continue
+
+        event_info["score"] = score
+        state["scores"][mid_str] = score
+
+        t1 = event_info.get("team1", match.team1)
+        t2 = event_info.get("team2", match.team2)
+        t1_cn = TEAM_CN.get(t1, placeholder_to_cn(t1))
+        t2_cn = TEAM_CN.get(t2, placeholder_to_cn(t2))
+        new_title = f"⚽ {t1_cn} {score} {t2_cn}"
+
+        local_date, local_h, local_m_val = get_local_time(
+            match.utc_hour, match.utc_min, match.date_str, tz_offset
+        )
+        if match.stage == "group":
+            stage_label = f"{match.group}组"
+        else:
+            stage_label = STAGE_CN.get(match.stage, match.stage)
+        new_notes = f"{stage_label} | 北京时间 {fmt_time(local_h, local_m_val)} | {match.venue} | {score}"
+
+        if not args.dry_run:
+            ok, resolved_uid = cal.update_event_by_uid_or_title(
+                event_info["calendar_name"], event_info.get("uid"),
+                t1_cn, t2_cn, new_title, new_notes,
+            )
+            if ok:
+                if resolved_uid and resolved_uid != event_info.get("uid"):
+                    event_info["uid"] = resolved_uid
+                updated += 1
+                print(f"  ✅ M{mid}: {new_title}")
+            else:
+                print(f"  ❌ M{mid}: 更新失败")
+        else:
+            updated += 1
+            print(f"  [DRY] M{mid}: {new_title}")
+
+    if not args.dry_run:
+        save_state(state)
+
+    print()
+    print("=" * 60)
+    mode = "[DRY RUN] " if args.dry_run else ""
+    print(f"  {mode}完成! 更新 {updated} 场比分")
+    print("=" * 60)
+
+# ---------------------------------------------------------------------------
+# Action: update-bracket
+# ---------------------------------------------------------------------------
+
+def run_update_bracket(args: argparse.Namespace) -> None:
+    """After a round completes, fill in next round team names from results."""
+    state = load_state()
+    if not state:
+        print("ERROR: 未找到 calendar_state.json，请先运行 init")
+        sys.exit(1)
+
+    if not args.extra_args:
+        print("ERROR: 请指定轮次，如: update-bracket R32")
+        sys.exit(1)
+
+    round_name = args.extra_args[0].upper()
+    if round_name not in NEXT_ROUNDS:
+        print(f"ERROR: 无效的轮次 '{round_name}'")
+        print(f"  可选: {', '.join(NEXT_ROUNDS.keys())}")
+        sys.exit(1)
+
+    tz_offset = state.get("timezone_offset", 8)
+    my_teams = set(state.get("my_teams", []))
+    hot_teams = set(state.get("hot_teams", []))
+    stage_label = STAGE_CN.get(round_name, round_name)
+
+    print("=" * 60)
+    print(f"2026 FIFA 世界杯 — {stage_label} 完赛 → 填充下一轮对阵")
+    print("=" * 60)
+    print()
+
+    if args.dry_run:
+        print("  [DRY RUN] 仅预览，不更新日历\n")
+
+    # Step 1: determine winners/losers for the given round
+    round_matches = [m for m in KNOCKOUT_MATCHES if m.stage == round_name]
+    winners: dict[int, str] = {}
+    losers: dict[int, str] = {}
+    incomplete = []
+
+    print(f"── {stage_label} 赛果 ──\n")
+    for m in round_matches:
+        mid_str = str(m.match_id)
+        score = state.get("scores", {}).get(mid_str)
+        if not score:
+            incomplete.append(m.match_id)
+            continue
+
+        event = state["events"].get(mid_str, {})
+        t1 = event.get("team1", m.team1)
+        t2 = event.get("team2", m.team2)
+
+        if t1 not in TEAM_CN or t2 not in TEAM_CN:
+            incomplete.append(m.match_id)
+            continue
+
+        winner, loser = _determine_winner(score, t1, t2)
+        if winner:
+            winners[m.match_id] = winner
+            losers[m.match_id] = loser
+            t1_cn = TEAM_CN[t1]
+            t2_cn = TEAM_CN[t2]
+            winner_cn = TEAM_CN[winner]
+            print(f"  ✅ M{m.match_id}: {t1_cn} {score} {t2_cn} → 晋级: {winner_cn}")
+        else:
+            incomplete.append(m.match_id)
+            t1_cn = TEAM_CN.get(t1, t1)
+            t2_cn = TEAM_CN.get(t2, t2)
+            print(f"  ⚠️  M{m.match_id}: {t1_cn} {score} {t2_cn} — 无法判断胜负")
+
+    if incomplete:
+        ids = ", ".join(f"M{x}" for x in incomplete)
+        print(f"\n  ⚠️  {len(incomplete)} 场比赛未完赛或无法判定: {ids}")
+        print(f"  仅更新已确定的对阵\n")
+
+    if not winners:
+        print("\n  没有可用的晋级结果")
+        return
+
+    # Step 2: update next round matches
+    next_stages = NEXT_ROUNDS[round_name]
+    next_matches = [m for m in KNOCKOUT_MATCHES if m.stage in next_stages]
+
+    print(f"\n── 填充下一轮对阵 ──\n")
+    updated = 0
+
+    for m in next_matches:
+        mid_str = str(m.match_id)
+        event_info = state["events"].get(mid_str, {})
+
+        old_t1 = event_info.get("team1", m.team1)
+        old_t2 = event_info.get("team2", m.team2)
+
+        new_t1 = _resolve_winner_loser(m.team1, winners, losers)
+        new_t2 = _resolve_winner_loser(m.team2, winners, losers)
+
+        if new_t1 == m.team1 and old_t1 != m.team1:
+            new_t1 = old_t1
+        if new_t2 == m.team2 and old_t2 != m.team2:
+            new_t2 = old_t2
+
+        if new_t1 == old_t1 and new_t2 == old_t2:
+            continue
+
+        t1_cn = TEAM_CN.get(new_t1, placeholder_to_cn(new_t1))
+        t2_cn = TEAM_CN.get(new_t2, placeholder_to_cn(new_t2))
+        m_stage_cn = STAGE_CN.get(m.stage, m.stage)
+
+        score = event_info.get("score")
+        if score:
+            new_title = f"⚽ {t1_cn} {score} {t2_cn}"
+        else:
+            new_title = f"⚽ {m_stage_cn}: {t1_cn} vs {t2_cn}"
+
+        new_color = _classify_knockout(new_t1, new_t2, my_teams, hot_teams, default="green")
+        old_color = event_info.get("color", "green")
+        old_cal = event_info.get("calendar_name", cal_name_for("green"))
+        new_cal = cal_name_for(new_color)
+
+        if not args.dry_run:
+            if new_color != old_color and event_info.get("uid"):
+                cal.delete_event_by_uid(old_cal, event_info["uid"])
+                account = _resolve_account(args)
+                _cal_rgb = dict([CAL_RED, CAL_YELLOW, CAL_GREEN, CAL_BLUE])
+                cal.ensure_calendar(new_cal, _cal_rgb.get(new_cal, (0, 45000, 0)), account)
+                local_date, local_h, local_m_val = get_local_time(
+                    m.utc_hour, m.utc_min, m.date_str, tz_offset
+                )
+                year, month, _ = local_date.split("-")
+                day = int(local_date.split("-")[2])
+                end_min = local_m_val + 30
+                end_h = local_h + 2
+                end_day = day
+                if end_min >= 60:
+                    end_min -= 60
+                    end_h += 1
+                if end_h >= 24:
+                    end_h -= 24
+                    end_day += 1
+                notes = f"{m_stage_cn} | 北京时间 {fmt_time(local_h, local_m_val)} | {m.venue}"
+                new_uid = cal.add_event(
+                    calendar_name=new_cal, title=new_title,
+                    start=(int(year), int(month), day, local_h, local_m_val),
+                    end=(int(year), int(month), end_day, end_h, end_min),
+                    location=m.venue, notes=notes,
+                )
+                if new_uid:
+                    event_info["uid"] = new_uid
+                    event_info["calendar_name"] = new_cal
+                    event_info["color"] = new_color
+                    updated += 1
+                    print(f"  {COLOR_ICON[new_color]} M{m.match_id}: {new_title} (→{new_cal})")
+                else:
+                    print(f"  ❌ M{m.match_id}: 移动日历失败")
+            elif event_info.get("uid"):
+                ok, resolved_uid = cal.update_event_by_uid_or_title(
+                    old_cal, event_info.get("uid"), t1_cn, t2_cn, new_title,
+                )
+                if ok:
+                    if resolved_uid and resolved_uid != event_info.get("uid"):
+                        event_info["uid"] = resolved_uid
+                    updated += 1
+                    print(f"  ✅ M{m.match_id}: {new_title}")
+                else:
+                    print(f"  ❌ M{m.match_id}: 更新失败")
+            else:
+                updated += 1
+
+            event_info["team1"] = new_t1
+            event_info["team2"] = new_t2
+            state["events"][mid_str] = event_info
+        else:
+            updated += 1
+            color_tag = f" →{COLOR_ICON[new_color]}" if new_color != old_color else ""
+            print(f"  [DRY] M{m.match_id}: {new_title}{color_tag}")
+
+    if not args.dry_run:
+        save_state(state)
+
+    print()
+    print("=" * 60)
+    mode = "[DRY RUN] " if args.dry_run else ""
+    print(f"  {mode}完成! 更新 {updated} 场对阵")
+    print("=" * 60)
+
+# ---------------------------------------------------------------------------
 # CLI
 # ---------------------------------------------------------------------------
 
 ACTIONS = {
     "init": run_init,
     "update": run_update,
+    "add-knockout": run_add_knockout,
+    "update-scores": run_update_scores,
+    "update-bracket": run_update_bracket,
 }
 
 
@@ -891,7 +1392,16 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "action", choices=ACTIONS.keys(),
-        help="init: write all 104 matches; update: refresh scores & bracket",
+        help=(
+            "init: write all 104 matches; update: refresh scores & bracket; "
+            "add-knockout: add knockout events; "
+            "update-scores: update scores (73:0-2 ...); "
+            "update-bracket: fill next round (R32/R16/QF/SF)"
+        ),
+    )
+    parser.add_argument(
+        "extra_args", nargs="*", default=[],
+        help="Scores (73:0-2) for update-scores, or round name (R32) for update-bracket",
     )
     parser.add_argument(
         "--my-teams", nargs="+", default=None,

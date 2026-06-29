@@ -242,6 +242,15 @@ KNOCKOUT_MATCHES: list[Match] = [
 
 ALL_MATCHES: list[Match] = GROUP_MATCHES + KNOCKOUT_MATCHES
 
+MATCH_BY_ID: dict[int, Match] = {m.match_id: m for m in ALL_MATCHES}
+
+NEXT_ROUNDS: dict[str, list[str]] = {
+    "R32": ["R16"],
+    "R16": ["QF"],
+    "QF": ["SF"],
+    "SF": ["3rd", "F"],
+}
+
 # ---------------------------------------------------------------------------
 # Third-place team candidate pools for R32 matches
 # ---------------------------------------------------------------------------
